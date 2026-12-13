@@ -108,6 +108,39 @@ class BrunataDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._client = await self.hass.async_add_executor_job(_create)
             return self._client
 
+    async def _async_fetch_cold_water(
+        self, client: BrunataClient, *, period_count: int
+    ) -> dict[str, list[Reading]]:
+        """Fetch monthly cold water volumes (m³) for all KW.. cost types and periods.
+
+        Best effort: failures are logged and never break the heating/hot water update.
+        """
+        result: dict[str, list[Reading]] = {}
+        try:
+            supported = await client.get_supported_cost_types()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Could not list Brunata cost types: %s", err)
+            return result
+
+        kw_types = sorted(
+            {ct for cts in (supported or {}).values() for ct in cts if ct.startswith("KW")}
+        )
+        for cost_type in kw_types:
+            by_timestamp: dict[Any, Reading] = {}
+            for i in range(period_count):
+                try:
+                    rows = await client.get_monthly_consumption(
+                        cost_type=cost_type, in_kwh=False, period_index=i
+                    )
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("No %s data for period %s: %s", cost_type, i, err)
+                    continue
+                for r in rows or []:
+                    by_timestamp[r.timestamp] = r
+            if by_timestamp:
+                result[cost_type] = sorted(by_timestamp.values(), key=lambda r: r.timestamp)
+        return result
+
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from Brunata."""
         client = await self._async_get_client()
@@ -152,6 +185,13 @@ class BrunataDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 monthly_by_cost_type[ct] = sorted(
                     monthly_by_cost_type[ct], key=lambda r: r.timestamp
                 )
+
+            # Cold water (KW..) is not mapped by the API's ReadingKind helpers, which only
+            # cover heating (HZ..) and hot water (WW..). Fetch its monthly volumes (m³)
+            # per cost type and period directly, so it can be shown like the others.
+            water_monthly_by_cost_type = await self._async_fetch_cold_water(
+                client, period_count=len(periods)
+            )
 
             comparison_task = client.get_consumption_comparison()
             forecast_task = client.get_consumption_forecast()
@@ -218,6 +258,23 @@ class BrunataDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     name=f"Brunata {uid} – {label} – {cost_type} – Verbrauch (kumulativ, kWh)",
                     unit=unit,
                     points=((r.timestamp, float(r.value)) for r in history),
+                )
+
+            # Cold water: cumulative m³ series as external statistics (Energy dashboard
+            # "Water" source and statistics cards), backfilled from the monthly values.
+            data["water_monthly_by_cost_type"] = water_monthly_by_cost_type
+            for cost_type, monthly in water_monthly_by_cost_type.items():
+                total = 0.0
+                points = []
+                for r in monthly:
+                    total += float(r.value)
+                    points.append((r.timestamp, round(total, 6)))
+                import_series_as_sum(
+                    self.hass,
+                    statistic_id=f"{DOMAIN}:{uid}_m3_total_{cost_type.lower()}",
+                    name=f"Brunata {uid} – Kaltwasser – {cost_type} – Verbrauch (kumulativ, m³)",
+                    unit="m³",
+                    points=points,
                 )
 
             return data
