@@ -42,6 +42,10 @@ You can change the update interval via the options flow.
 
 - The **cumulative kWh** sensors are also written as **long-term statistics** into the recorder.
 - The cumulative kWh history is built as a cumulative sum from the monthly values and imported.
+- **Cold water** (`KW..` cost types, e.g. `KW01`) is fetched as monthly volumes in m³ for all
+  dashboard periods and imported as the external statistic `brunata:<id>_m3_total_<cost_type>`
+  (cumulative m³). It can be added as a **Water** source in the Energy dashboard or used in
+  statistics cards. Cold water is best effort: if the portal has no `KW..` data, nothing changes.
 
 ### Security & Privacy
 
